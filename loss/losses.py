@@ -223,30 +223,31 @@ _reduction_modes = ['none', 'mean', 'sum']
 
 class DarkFocusedGradientLoss(nn.Module):
     """
-    Dark-Focused / Bright-Focused Spatial Gradient Difference Loss (Tên cũ: RegionLSGDLoss / LSGD).
+    FocusingGradient Loss (L_FG) with three configurable luminance-weighting regimes:
+      - 'dark'    (dark_focus=True):  Omega = clip((1 - I)^eta, eps, 1)  [prioritizes shadows]
+      - 'light'   (dark_focus=False): Omega = clip(I^eta, eps, 1)        [prioritizes highlights]
+      - 'balance' (dark_focus=None):  Omega = 1                          [uniform gradient loss]
 
-    Chức năng cốt lõi:
-    - So sánh sai khác gradient bậc một (Spatial Gradient Difference) giữa ảnh dự đoán (pred)
-      và ảnh mục tiêu (gt) theo cả hai hướng ngang (x) và dọc (y) để bảo toàn chi tiết và biên cạnh.
-    
-    Cơ chế Tập trung theo vùng sáng/tối (Focus Mechanism):
-    - Khi dark_focus=True: Tập trung PHẠT NẶNG NẾU SAI LỆCH Ở VÙNG TỐI.
-      Trọng số: weight = (1.0 - luminance)^gamma
-      (Vùng tối có trọng số phạt cao, vùng sáng có trọng số phạt thấp).
-    - Khi dark_focus=False: Tập trung PHẠT NẶNG NẾU SAI LỆCH Ở VÙNG SÁNG.
-      Trọng số: weight = (luminance)^gamma
-      (Vùng sáng có trọng số phạt cao, vùng tối có trọng số phạt thấp).
-    - Khi dark_focus=None: Phạt đồng đều trên toàn bộ ảnh (không dùng trọng số phân vùng).
+    Improvements for scientific rigor:
+    - Per-sample weight normalization (`normalize_weight=True`) ensures the mean spatial
+      weight is strictly 1.0 across all three modes and across images of different average
+      brightness, keeping the effective loss scale identical between DarkFocus, LightFocus,
+      and Balance.
+    - Symmetric spatial edge weighting aligns pixel weights with finite-difference pairs
+      (0.5 * (w[i+1] + w[i])).
+    - Uses I = max(R, G, B) consistently across both RGB and HVI branches.
     """
 
     def __init__(
         self,
-        loss_weight=1.0,
-        reduction='mean',
+        loss_weight: float = 1.0,
+        reduction: str = 'mean',
         dark_focus=True,
-        dark_power=1.0,
-        eps=1e-6,
-        use_dark_weight=None,  # Hỗ trợ tương thích ngược với code cũ
+        dark_power: float = 1.0,
+        eps: float = 1e-6,
+        use_dark_weight=None,
+        focus_mode: str = None,
+        normalize_weight: bool = True,
     ):
         super(DarkFocusedGradientLoss, self).__init__()
 
@@ -257,108 +258,96 @@ class DarkFocusedGradientLoss(nn.Module):
 
         self.loss_weight = loss_weight
         self.reduction = reduction
-        # Nếu có truyền use_dark_weight từ code cũ, ưu tiên gán cho dark_focus
-        self.dark_focus = use_dark_weight if use_dark_weight is not None else dark_focus
         self.dark_power = dark_power
         self.eps = eps
+        self.normalize_weight = normalize_weight
 
-    def compute_spatial_gradient(self, img):
-        """
-        Tính gradient không gian bậc nhất theo hướng x và y.
-        img: [B, C, H, W]
-        Trả về:
-            grad_x: [B, C, H, W - 1]
-            grad_y: [B, C, H - 1, W]
-        """
+        # Resolve focusing regime cleanly while maintaining full backward compatibility
+        if focus_mode is not None:
+            mode = str(focus_mode).strip().lower()
+            if mode not in ('dark', 'light', 'balance'):
+                raise ValueError(
+                    f"Unsupported focus_mode='{focus_mode}'. Choose 'dark', 'light', or 'balance'."
+                )
+            self.focus_mode = mode
+            self.dark_focus = True if mode == 'dark' else (False if mode == 'light' else None)
+        else:
+            raw_flag = use_dark_weight if use_dark_weight is not None else dark_focus
+            self.dark_focus = raw_flag
+            if raw_flag is True:
+                self.focus_mode = 'dark'
+            elif raw_flag is False:
+                self.focus_mode = 'light'
+            else:
+                self.focus_mode = 'balance'
+
+    @staticmethod
+    def compute_spatial_gradient(img: torch.Tensor):
+        """First-order horizontal and vertical finite differences."""
         grad_x = img[:, :, :, 1:] - img[:, :, :, :-1]
         grad_y = img[:, :, 1:, :] - img[:, :, :-1, :]
         return grad_x, grad_y
 
-    def compute_weight_map(self, gt, is_hvi=False):
+    def compute_weight_map(self, gt: torch.Tensor, is_hvi: bool = False) -> torch.Tensor:
         """
-        Tính toán bản đồ trọng số:
-        - Nếu dark_focus=True:  Phạt vùng tối  -> weight = (1.0 - luminance) ^ dark_power
-        - Nếu dark_focus=False: Phạt vùng sáng -> weight = (luminance) ^ dark_power
+        Compute normalized spatial weight map Omega_tilde from ground-truth intensity I = max(R, G, B).
         """
         channels = gt.shape[1]
-
         if channels == 3:
-            if is_hvi:
-                # Trong không gian HVI, kênh thứ 3 là kênh độ rọi I
-                luminance = gt[:, 2:3]
-            else:
-                # Trong không gian RGB, tính độ chói theo công thức chuẩn BT.601
-                luminance = (
-                    0.299 * gt[:, 0:1]
-                    + 0.587 * gt[:, 1:2]
-                    + 0.114 * gt[:, 2:3]
-                )
+            luminance = gt[:, 2:3] if is_hvi else gt.max(dim=1, keepdim=True)[0]
         elif channels == 1:
             luminance = gt
         else:
             raise ValueError(f'Unsupported channel size for weight map: {channels}')
 
-        # Đảm bảo độ chói nằm trong khoảng [0, 1]
-        luminance = torch.clamp(luminance, min=0.0, max=1.0)
+        luminance = torch.clamp(luminance.detach(), min=0.0, max=1.0)
 
-        # ----------------------------------------------------------------------
-        # PHÂN ĐỊNH TRỌNG SỐ THEO DARK_FOCUS:
-        # - dark_focus = True:  Phạt nặng nếu sai ở VÙNG TỐI (1.0 - luminance)
-        # - dark_focus = False: Phạt nặng nếu sai ở VÙNG SÁNG (luminance)
-        # ----------------------------------------------------------------------
-        if self.dark_focus is True:
+        if self.focus_mode == 'dark':
             target_weight = 1.0 - luminance
-        elif self.dark_focus is False:
+        elif self.focus_mode == 'light':
             target_weight = luminance
         else:
-            # Nếu dark_focus là None: trọng số bằng 1.0 đồng đều
             return torch.ones_like(luminance)
 
         if self.dark_power != 1.0:
             target_weight = target_weight.pow(self.dark_power)
 
         weight = target_weight.clamp(min=self.eps, max=1.0)
+
+        if self.normalize_weight:
+            # Normalize per sample so mean(weight) == 1.0 across all focus modes
+            weight = weight / (weight.mean(dim=(2, 3), keepdim=True) + self.eps)
+
         return weight
 
-    def reduction_fn(self, x):
+    def reduction_fn(self, x: torch.Tensor) -> torch.Tensor:
         if self.reduction == 'mean':
             return x.mean()
         elif self.reduction == 'sum':
             return x.sum()
         return x
 
-    def forward(self, pred, gt, is_hvi=False):
-        """
-        pred: [B, C, H, W] - Ảnh đầu ra dự đoán của mô hình (RGB hoặc HVI)
-        gt:   [B, C, H, W] - Ảnh mục tiêu Ground-Truth (RGB hoặc HVI)
-        is_hvi: bool       - Đặt True nếu ảnh đầu vào đang ở không gian màu HVI
-        """
-        # 1. Tính toán gradient không gian cho pred và gt
+    def forward(self, pred: torch.Tensor, gt: torch.Tensor, is_hvi: bool = False) -> torch.Tensor:
         pred_gx, pred_gy = self.compute_spatial_gradient(pred)
         gt_gx, gt_gy = self.compute_spatial_gradient(gt)
 
-        # 2. Tính sai lệch gradient bậc một (L1 Gradient Difference)
         diff_x = torch.abs(pred_gx - gt_gx)
         diff_y = torch.abs(pred_gy - gt_gy)
 
-        # 3. Áp dụng cơ chế trọng số (Dark Focus hoặc Bright Focus)
-        if self.dark_focus is not None:
+        if self.focus_mode != 'balance':
             weight = self.compute_weight_map(gt, is_hvi=is_hvi)
-            weight_x = weight[:, :, :, 1:]
-            weight_y = weight[:, :, 1:, :]
-
+            # Symmetric spatial weighting aligned with pixel pairs (j, j+1) and (i, i+1)
+            weight_x = 0.5 * (weight[:, :, :, 1:] + weight[:, :, :, :-1])
+            weight_y = 0.5 * (weight[:, :, 1:, :] + weight[:, :, :-1, :])
             diff_x = diff_x * weight_x
             diff_y = diff_y * weight_y
 
-        # 4. Gom nhóm theo reduction và nhân loss weight
-        loss_x = self.reduction_fn(diff_x)
-        loss_y = self.reduction_fn(diff_y)
-
-        loss = loss_x + loss_y
+        loss = self.reduction_fn(diff_x) + self.reduction_fn(diff_y)
         return loss * self.loss_weight
 
 
-# Alias giữ nguyên tương thích 100% với toàn bộ codebase cũ (train.py, train_ddp.py, eval.py)
+# Aliases (paper name + legacy codebase compatibility)
+FocusingGradientLoss = DarkFocusedGradientLoss
 RegionLSGDLoss = DarkFocusedGradientLoss
 LSGDLoss = DarkFocusedGradientLoss
 DarkFocusedSpatialGradientLoss = DarkFocusedGradientLoss

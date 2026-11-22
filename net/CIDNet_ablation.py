@@ -192,47 +192,41 @@ class CIDNetAblation(nn.Module, PyTorchModelHubMixin):
         # ENCODER
         # =====================================================================
         # Stage 1 (Scale 1/2)
-        i_enc2, hv_2 = self._forward_block(self.I_block1, self.HV_block1, i_enc1, hv_1)
-        v_jump1 = i_enc2
-        hv_jump1 = hv_2
-        i_enc2 = self.IE_block2(i_enc2)
-        hv_2 = self.HVE_block2(hv_2)
+        i_s1, hv_s1 = self._forward_block(self.I_block1, self.HV_block1, i_enc1, hv_1)
+        i_enc2 = self.IE_block2(i_s1)
+        hv_enc2 = self.HVE_block2(hv_s1)
 
-        # Stage 2 (Scale 1/4)
-        i_enc3, hv_3 = self._forward_block(self.I_block2, self.HV_block2, i_enc2, hv_2)
-        v_jump2 = i_enc3
-        hv_jump2 = hv_3
-        i_enc3 = self.IE_block3(i_enc2)
-        hv_3 = self.HVE_block3(hv_2)
+        # Stage 2 (Scale 1/4) -> refined outputs feed BOTH skip and Bottleneck
+        i_s2, hv_s2 = self._forward_block(self.I_block2, self.HV_block2, i_enc2, hv_enc2)
+        i_enc3 = self.IE_block3(i_s2)
+        hv_enc3 = self.HVE_block3(hv_s2)
 
         # Stage 3 - Bottleneck Encoder (Scale 1/8)
-        i_enc4, hv_4 = self._forward_block(self.I_block3, self.HV_block3, i_enc3, hv_3)
+        i_s3, hv_s3 = self._forward_block(self.I_block3, self.HV_block3, i_enc3, hv_enc3)
 
         # Stage 4 - Bottleneck Decoder (Scale 1/8)
-        i_dec4, hv_4 = self._forward_block(self.I_block4, self.HV_block4, i_enc4, hv_4)
+        i_s4, hv_s4 = self._forward_block(self.I_block4, self.HV_block4, i_s3, hv_s3)
 
         # =====================================================================
         # DECODER
         # =====================================================================
-        # Stage 5 (Scale 1/4)
-        hv_3 = self.HVD_block3(hv_4, hv_jump2)
-        i_dec3 = self.ID_block3(i_dec4, v_jump2)
-
-        i_dec2, hv_2 = self._forward_block(self.I_block5, self.HV_block5, i_dec3, hv_3)
+        # Stage 5 (Scale 1/4) -> refined outputs feed Stage 6 Upsample properly
+        hv_dec3 = self.HVD_block3(hv_s4, hv_s2)
+        i_dec3 = self.ID_block3(i_s4, i_s2)
+        i_s5, hv_s5 = self._forward_block(self.I_block5, self.HV_block5, i_dec3, hv_dec3)
 
         # Stage 6 (Scale 1/2)
-        hv_2 = self.HVD_block2(hv_2, hv_jump1)
-        i_dec2 = self.ID_block2(i_dec3, v_jump1)
-
-        i_dec1, hv_1 = self._forward_block(self.I_block6, self.HV_block6, i_dec2, hv_2)
+        hv_dec2 = self.HVD_block2(hv_s5, hv_s1)
+        i_dec2 = self.ID_block2(i_s5, i_s1)
+        i_s6, hv_s6 = self._forward_block(self.I_block6, self.HV_block6, i_dec2, hv_dec2)
 
         # =====================================================================
         # TÁI TẠO ĐẦU RA (RECONSTRUCTION)
         # =====================================================================
-        i_dec1 = self.ID_block1(i_dec1, i_jump0)
+        i_dec1 = self.ID_block1(i_s6, i_jump0)
         i_dec0 = self.ID_block0(i_dec1)
-        hv_1 = self.HVD_block1(hv_1, hv_jump0)
-        hv_0 = self.HVD_block0(hv_1)
+        hv_dec1 = self.HVD_block1(hv_s6, hv_jump0)
+        hv_0 = self.HVD_block0(hv_dec1)
 
         output_hvi = torch.cat([hv_0, i_dec0], dim=1) + hvi
         output_rgb = self.trans.PHVIT(output_hvi)
@@ -243,14 +237,18 @@ class CIDNetAblation(nn.Module, PyTorchModelHubMixin):
 
         if return_feats:
             feats = {
-                'i_enc2': i_enc2,
-                'hv_2': hv_2,
-                'i_enc3': i_enc3,
-                'hv_3': hv_3,
-                'i_enc4': i_enc4,
-                'hv_4': hv_4,
-                'i_dec2': i_dec2,
-                'i_dec1': i_dec1,
+                'i_s1': i_s1,
+                'hv_s1': hv_s1,
+                'i_s2': i_s2,
+                'hv_s2': hv_s2,
+                'i_s3': i_s3,
+                'hv_s3': hv_s3,
+                'i_s4': i_s4,
+                'hv_s4': hv_s4,
+                'i_s5': i_s5,
+                'hv_s5': hv_s5,
+                'i_s6': i_s6,
+                'hv_s6': hv_s6,
             }
             return output_rgb, feats
 

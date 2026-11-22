@@ -1,70 +1,70 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from huggingface_hub import PyTorchModelHubMixin
 
 from net.HVI_transform import RGB_HVI
 from net.transformer_utils import NormDownsample, NormUpsample
-from net.Edge_LCA import Edge_Guided_I_LCA
 from net.LCA import I_LCA
 from net.standard_mamba import StandardMamba
-from net.edge_filter import EdgeExtractor
 
 
 class CIDNet(nn.Module, PyTorchModelHubMixin):
     """
-    CIDNet phiên bản Separable Learning kết hợp StandardMamba và Dò cạnh (Edge Detector):
-    - Nhánh Intensity (I) được trích xuất bản đồ cạnh thông qua EdgeExtractor (Sobel + Laplacian + Conv1x1).
-    - Bản đồ cạnh điều phối Cross Attention trong Edge_Guided_I_LCA (tăng cường viền và dập tắt nhiễu vùng tối).
-    - Nhánh I sau khi được tinh chỉnh và làm rõ biên sẽ dẫn đường cho StandardMamba phục hồi màu sắc nhánh HV.
-    """
-    def __init__(self, 
-                 channels=[36, 36, 72, 144],
-                 heads=[1, 2, 4, 8],
-                 norm=False,
-                 dark_focus=True):
-        super(CIDNet, self).__init__()
-        
-        [ch1, ch2, ch3, ch4] = channels
-        [head1, head2, head3, head4] = heads
-        
-        # 1. Bộ trích xuất cạnh cấu trúc (từ kênh Intensity - 1 kênh)
-        #self.edge_extractor = EdgeExtractor(in_channels=1)
+    Asymmetric Baseline (w/o EdgeLCA, w/o IGMamba): Standard I_LCA (I) + StandardMamba (HV).
 
-        # 2. Nhánh Màu sắc (HV_ways)
+    Fixes the Stage 2 and Stage 5 wiring bugs so `I_LCA5` is properly connected to `ID_block2`
+    (previously 100% dead / zero gradient in this variant).
+    """
+
+    def __init__(
+        self,
+        channels=[36, 36, 72, 144],
+        heads=[1, 2, 4, 8],
+        norm: bool = False,
+        enable_padding: bool = True,
+        **kwargs,
+    ):
+        super(CIDNet, self).__init__()
+        self.enable_padding = enable_padding
+        ch1, ch2, ch3, ch4 = channels
+        _, head2, head3, head4 = heads
+
+        # Chrominance branch (HV_ways)
         self.HVE_block0 = nn.Sequential(
             nn.ReplicationPad2d(1),
-            nn.Conv2d(3, ch1, 3, stride=1, padding=0, bias=False)
+            nn.Conv2d(3, ch1, kernel_size=3, stride=1, padding=0, bias=False),
         )
         self.HVE_block1 = NormDownsample(ch1, ch2, use_norm=norm)
         self.HVE_block2 = NormDownsample(ch2, ch3, use_norm=norm)
         self.HVE_block3 = NormDownsample(ch3, ch4, use_norm=norm)
-        
+
         self.HVD_block3 = NormUpsample(ch4, ch3, use_norm=norm)
         self.HVD_block2 = NormUpsample(ch3, ch2, use_norm=norm)
         self.HVD_block1 = NormUpsample(ch2, ch1, use_norm=norm)
         self.HVD_block0 = nn.Sequential(
             nn.ReplicationPad2d(1),
-            nn.Conv2d(ch1, 2, 3, stride=1, padding=0, bias=False)
+            nn.Conv2d(ch1, 2, kernel_size=3, stride=1, padding=0, bias=False),
         )
-        
-        # 3. Nhánh Độ rọi (I_ways)
+
+        # Intensity branch (I_ways)
         self.IE_block0 = nn.Sequential(
             nn.ReplicationPad2d(1),
-            nn.Conv2d(1, ch1, 3, stride=1, padding=0, bias=False),
+            nn.Conv2d(1, ch1, kernel_size=3, stride=1, padding=0, bias=False),
         )
         self.IE_block1 = NormDownsample(ch1, ch2, use_norm=norm)
         self.IE_block2 = NormDownsample(ch2, ch3, use_norm=norm)
         self.IE_block3 = NormDownsample(ch3, ch4, use_norm=norm)
-        
+
         self.ID_block3 = NormUpsample(ch4, ch3, use_norm=norm)
         self.ID_block2 = NormUpsample(ch3, ch2, use_norm=norm)
         self.ID_block1 = NormUpsample(ch2, ch1, use_norm=norm)
         self.ID_block0 = nn.Sequential(
             nn.ReplicationPad2d(1),
-            nn.Conv2d(ch1, 1, 3, stride=1, padding=0, bias=False),
+            nn.Conv2d(ch1, 1, kernel_size=3, stride=1, padding=0, bias=False),
         )
-        
-        # 4. Các khối Edge-Guided I_LCA (Cross Attention có điều biến cạnh)
+
+        # Standard I_LCA
         self.I_LCA1 = I_LCA(ch2, head2)
         self.I_LCA2 = I_LCA(ch3, head3)
         self.I_LCA3 = I_LCA(ch4, head4)
@@ -72,118 +72,89 @@ class CIDNet(nn.Module, PyTorchModelHubMixin):
         self.I_LCA5 = I_LCA(ch3, head3)
         self.I_LCA6 = I_LCA(ch2, head2)
 
-        # 5. Các khối StandardMamba (Illumination-Guided Delta Modulation Mamba)
+        # Standard 2D Mamba
         self.StandardMamba_1 = StandardMamba(ch2)
         self.StandardMamba_2 = StandardMamba(ch3)
         self.StandardMamba_3 = StandardMamba(ch4)
         self.StandardMamba_4 = StandardMamba(ch4)
         self.StandardMamba_5 = StandardMamba(ch3)
         self.StandardMamba_6 = StandardMamba(ch2)
-        
+
         self.trans = RGB_HVI()
 
-    @property
-    def dark_focus(self) -> bool:
-        return self.StandardMamba_1.dark_focus
+    def _pad_input(self, x: torch.Tensor, factor: int = 8):
+        orig_h, orig_w = x.shape[2], x.shape[3]
+        if not self.enable_padding:
+            return x, orig_h, orig_w, 0, 0
+        pad_h = (factor - orig_h % factor) % factor
+        pad_w = (factor - orig_w % factor) % factor
+        if pad_h > 0 or pad_w > 0:
+            x = F.pad(x, (0, pad_w, 0, pad_h), mode='replicate')
+        return x, orig_h, orig_w, pad_h, pad_w
 
-    @dark_focus.setter
-    def dark_focus(self, val: bool):
-        for m in self.modules():
-            if isinstance(m, StandardMamba):
-                m.dark_focus = val
-        
-    def forward(self, x, return_feats=False):
+    def forward(self, x: torch.Tensor, return_feats: bool = False):
+        x, orig_h, orig_w, pad_h, pad_w = self._pad_input(x, factor=8)
         dtypes = x.dtype
+
         hvi = self.trans.HVIT(x)
-        i = hvi[:, 2:3, :, :].to(dtypes)  # Kênh Intensity [B, 1, H, W]
+        i = hvi[:, 2:3, :, :].to(dtypes)
 
-        # =====================================================================
-        # BƯỚC 1: TRÍCH XUẤT BẢN ĐỒ CẠNH TỪ KÊNH I (1 lần ở đầu mạng)
-        # =====================================================================
-        #edge_map = self.edge_extractor(i).to(dtypes)  # [B, 1, H, W]
+        i_jump0 = self.IE_block0(i)
+        hv_jump0 = self.HVE_block0(hvi)
+        i_enc1 = self.IE_block1(i_jump0)
+        hv_enc1 = self.HVE_block1(hv_jump0)
 
-        # Trích xuất đặc trưng nông
-        i_enc0 = self.IE_block0(i)
-        i_enc1 = self.IE_block1(i_enc0)
-        hv_0 = self.HVE_block0(hvi)
-        hv_1 = self.HVE_block1(hv_0)
+        # Encoder
+        i_s1 = self.I_LCA1(i_enc1, hv_enc1)
+        hv_s1 = self.StandardMamba_1(hv_enc1)
+        i_enc2 = self.IE_block2(i_s1)
+        hv_enc2 = self.HVE_block2(hv_s1)
 
-        i_jump0 = i_enc0
-        hv_jump0 = hv_0
+        i_s2 = self.I_LCA2(i_enc2, hv_enc2)
+        hv_s2 = self.StandardMamba_2(hv_enc2)
+        i_enc3 = self.IE_block3(i_s2)
+        hv_enc3 = self.HVE_block3(hv_s2)
 
-        # =====================================================================
-        # BƯỚC 2: ENCODER (Học phân tách có hướng dẫn cạnh và Mamba)
-        # =====================================================================
-        # Tầng Encoder 1 (Scale 1/2)
-        i_enc2 = self.I_LCA1(i_enc1, hv_1)
-        hv_2 = self.StandardMamba_1(hv_1, i_enc2)
-        v_jump1 = i_enc2
-        hv_jump1 = hv_2
-        i_enc2 = self.IE_block2(i_enc2)
-        hv_2 = self.HVE_block2(hv_2)
-        
-        # Tầng Encoder 2 (Scale 1/4)
-        i_enc3 = self.I_LCA2(i_enc2, hv_2)
-        hv_3 = self.StandardMamba_2(hv_2, i_enc3)
-        v_jump2 = i_enc3
-        hv_jump2 = hv_3
-        i_enc3 = self.IE_block3(i_enc2)
-        hv_3 = self.HVE_block3(hv_2)
-        
-        # Tầng Bottleneck Encoder (Scale 1/8)
-        i_enc4 = self.I_LCA3(i_enc3, hv_3)
-        hv_4 = self.StandardMamba_3(hv_3, i_enc4)
-        
-        # Tầng Bottleneck Decoder (Scale 1/8)
-        i_dec4 = self.I_LCA4(i_enc4, hv_4)
-        hv_4 = self.StandardMamba_4(hv_4, i_dec4)
-        
-        # =====================================================================
-        # BƯỚC 3: DECODER
-        # =====================================================================
-        # Tầng Decoder 2 (Scale 1/4)
-        hv_3 = self.HVD_block3(hv_4, hv_jump2)
-        i_dec3 = self.ID_block3(i_dec4, v_jump2)
+        i_s3 = self.I_LCA3(i_enc3, hv_enc3)
+        hv_s3 = self.StandardMamba_3(hv_enc3)
 
-        i_dec2 = self.I_LCA5(i_dec3, hv_3)
-        hv_2 = self.StandardMamba_5(hv_3, i_dec2)
-        
-        # Tầng Decoder 1 (Scale 1/2)
-        hv_2 = self.HVD_block2(hv_2, hv_jump1)
-        i_dec2 = self.ID_block2(i_dec3, v_jump1)
-        
-        i_dec1 = self.I_LCA6(i_dec2, hv_2)
-        hv_1 = self.StandardMamba_6(hv_2, i_dec1)
+        # Decoder
+        i_s4 = self.I_LCA4(i_s3, hv_s3)
+        hv_s4 = self.StandardMamba_4(hv_s3)
 
-        # =====================================================================
-        # BƯỚC 4: TÁI TẠO ĐẦU RA (RECONSTRUCTION)
-        # =====================================================================
-        i_dec1 = self.ID_block1(i_dec1, i_jump0)
-        i_dec0 = self.ID_block0(i_dec1)
-        hv_1 = self.HVD_block1(hv_1, hv_jump0)
-        hv_0 = self.HVD_block0(hv_1)
-        
-        output_hvi = torch.cat([hv_0, i_dec0], dim=1) + hvi
+        i_dec3 = self.ID_block3(i_s4, i_s2)
+        hv_dec3 = self.HVD_block3(hv_s4, hv_s2)
+        i_s5 = self.I_LCA5(i_dec3, hv_dec3)
+        hv_s5 = self.StandardMamba_5(hv_dec3)
+
+        i_dec2 = self.ID_block2(i_s5, i_s1)
+        hv_dec2 = self.HVD_block2(hv_s5, hv_s1)
+        i_s6 = self.I_LCA6(i_dec2, hv_dec2)
+        hv_s6 = self.StandardMamba_6(hv_dec2)
+
+        # Reconstruction
+        i_res = self.ID_block0(self.ID_block1(i_s6, i_jump0))
+        hv_res = self.HVD_block0(self.HVD_block1(hv_s6, hv_jump0))
+
+        output_hvi = torch.cat([hv_res, i_res], dim=1) + hvi
         output_rgb = self.trans.PHVIT(output_hvi)
 
-        if return_feats:
-            feats = {
-                #'edge_map': edge_map,
-                'i_enc2': i_enc2,
-                'hv_2': hv_2,
-                'i_enc3': i_enc3,
-                'hv_3': hv_3,
-                'i_enc4': i_enc4,
-                'hv_4': hv_4,
-                'i_dec2': i_dec2,
-                'i_dec1': i_dec1
-            }
-            return output_rgb, feats
+        if pad_h > 0 or pad_w > 0:
+            output_rgb = output_rgb[:, :, :orig_h, :orig_w]
 
+        if return_feats:
+            return output_rgb, {
+                'i_s1': i_s1, 'hv_s1': hv_s1,
+                'i_s2': i_s2, 'hv_s2': hv_s2,
+                'i_s3': i_s3, 'hv_s3': hv_s3,
+                'i_s4': i_s4, 'hv_s4': hv_s4,
+                'i_s5': i_s5, 'hv_s5': hv_s5,
+                'i_s6': i_s6, 'hv_s6': hv_s6,
+            }
         return output_rgb
-    
-    def HVIT(self, x):
+
+    def HVIT(self, x: torch.Tensor) -> torch.Tensor:
         return self.trans.HVIT(x)
-    
-    def RGB2YCrCb(self, x):
+
+    def RGB2YCrCb(self, x: torch.Tensor) -> torch.Tensor:
         return self.trans.RGB2YCrCb(x)
