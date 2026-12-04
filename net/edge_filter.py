@@ -14,7 +14,7 @@ class EdgeExtractor(nn.Module):
         super(EdgeExtractor, self).__init__()
         self.in_channels = in_channels
         self.rgb_to_gray = (rgb_to_gray and in_channels == 3)
-        self.use_blur = use_blur
+        self.use_blur = False
         
         # 1. Bộ lọc Gaussian làm mờ dập tắt nhiễu hạt (Noise Suppression Pre-filter)
         if self.use_blur:
